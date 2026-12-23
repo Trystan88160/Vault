@@ -1,5 +1,5 @@
 /* ── Service Worker — Vault ── */
-const CACHE_NAME = 'vault-v61';
+const CACHE_NAME = 'vault-v62';
 
 /* Fichiers à mettre en cache dès l'installation
    (chemins relatifs : fonctionne quel que soit le dossier d'hébergement) */
@@ -8,6 +8,7 @@ const STATIC_ASSETS = [
   './index.html',
   './app.css',
   './app.js',
+  './confidentialite.html',
   './icon-192.png',
   './icon-512.png',
   'https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js',
@@ -98,7 +99,8 @@ self.addEventListener('fetch', event => {
           caches.open(CACHE_NAME).then(cache => cache.put(event.request, clone));
           return response;
         })
-        .catch(() => caches.match(event.request))
+        .catch(() => caches.match(event.request)
+          .then(cached => cached || caches.match(event.request, { ignoreSearch: true })))
     );
     return;
   }

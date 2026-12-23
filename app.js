@@ -49,12 +49,24 @@ const app = {
 
     async init() {
 
+        /* Retour depuis l'e-mail « mot de passe oublié » (ou lien périmé) */
+        const lien = new URLSearchParams(location.hash.slice(1));
+        if (lien.has('access_token') || lien.has('error_code')) history.replaceState(null, '', location.pathname + location.search);
+        if (lien.get('type') === 'recovery' && lien.get('access_token')) {
+            this._recup = { access_token: lien.get('access_token'), refresh_token: lien.get('refresh_token') };
+            this._hideLoader();
+            this._showAuthScreen();
+            this._modeAuth('nouveau');
+            return;
+        }
+
         this._showLoader();
         const isAuth = await this._checkAuth();
         this._hideLoader();
 
         if (!isAuth) {
             this._showAuthScreen();
+            if (lien.has('error_code')) this._setAuthError('Ce lien a expiré ou a déjà été utilisé : redemande-en un.');
             return;
         }
 
@@ -76,26 +88,36 @@ const app = {
         if (s) s.style.display = 'none';
     },
 
-    showLogin() {
-        this._auth.mode = 'login';
-        document.getElementById('auth-subtitle').textContent = 'Connectez-vous pour accéder à vos données';
-        document.getElementById('auth-submit').textContent = 'Se connecter';
-        document.getElementById('auth-password2').style.display = 'none';
-        document.getElementById('auth-switch-login').style.display = 'block';
-        document.getElementById('auth-switch-signup').style.display = 'none';
-        document.getElementById('auth-error').style.display = 'none';
-        document.getElementById('auth-success').style.display = 'none';
-    },
+    showLogin()  { this._modeAuth('login'); },
+    showSignup() { this._modeAuth('signup'); },
+    showOubli()  { this._modeAuth('oubli'); },
 
-    showSignup() {
-        this._auth.mode = 'signup';
-        document.getElementById('auth-subtitle').textContent = 'Créez votre compte gratuitement';
-        document.getElementById('auth-submit').textContent = "S'inscrire";
-        document.getElementById('auth-password2').style.display = 'block';
-        document.getElementById('auth-switch-login').style.display = 'none';
-        document.getElementById('auth-switch-signup').style.display = 'block';
-        document.getElementById('auth-error').style.display = 'none';
-        document.getElementById('auth-success').style.display = 'none';
+    /* login · signup · oubli (demander le lien) · nouveau (choisir un mot de passe) */
+    _modeAuth(mode) {
+        this._auth.mode = mode;
+        const textes = {
+            login:   ['Connectez-vous pour accéder à vos données', 'Se connecter'],
+            signup:  ['Créez votre compte gratuitement', "S'inscrire"],
+            oubli:   ['Recevez un lien pour choisir un nouveau mot de passe', 'Recevoir le lien'],
+            nouveau: ['Choisissez votre nouveau mot de passe', 'Enregistrer']
+        };
+        const voir = (id, oui) => { document.getElementById(id).style.display = oui ? 'block' : 'none'; };
+        document.getElementById('auth-subtitle').textContent = textes[mode][0];
+        const btn = document.getElementById('auth-submit');
+        btn.textContent = textes[mode][1];
+        btn.disabled = false;
+        const mdp = document.getElementById('auth-password');
+        mdp.placeholder = mode === 'nouveau' ? 'Nouveau mot de passe' : 'Mot de passe';
+        mdp.autocomplete = mode === 'login' ? 'current-password' : 'new-password';
+        voir('auth-email', mode !== 'nouveau');
+        voir('auth-password', mode !== 'oubli');
+        voir('auth-password2', mode === 'signup' || mode === 'nouveau');
+        voir('auth-forgot', mode === 'login');
+        voir('auth-consent', mode === 'signup');
+        voir('auth-switch-login', mode === 'login');
+        voir('auth-switch-signup', mode === 'signup' || mode === 'oubli');
+        voir('auth-error', false);
+        voir('auth-success', false);
     },
 
     _setAuthError(msg) {
@@ -110,12 +132,36 @@ const app = {
         document.getElementById('auth-error').style.display = 'none';
     },
 
+    async _authMotDePasse(email, password, password2) {
+        const btn = document.getElementById('auth-submit');
+        const oubli = this._auth.mode === 'oubli';
+        if (oubli && !email) { this._setAuthError('Saisis ton adresse e-mail.'); return; }
+        if (!oubli && password.length < 6) { this._setAuthError('Le mot de passe doit faire au moins 6 caractères.'); return; }
+        if (!oubli && password !== password2) { this._setAuthError('Les mots de passe ne correspondent pas.'); return; }
+        const texte = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '⏳ Chargement…';
+        try {
+            if (oubli) {
+                await this._demanderLien(email);
+                this._setAuthSuccess('✅ Si un compte existe avec cette adresse, un e-mail vient de partir. Pense à regarder les indésirables.');
+            } else {
+                await this._enregistrerNouveauMotDePasse(password);
+            }
+        } catch(e) {
+            this._setAuthError(e.message);
+        }
+        btn.disabled = false;
+        btn.textContent = texte;
+    },
+
     async authSubmit() {
         const btn = document.getElementById('auth-submit');
         const email = document.getElementById('auth-email').value.trim();
         const password = document.getElementById('auth-password').value;
         const password2 = document.getElementById('auth-password2').value;
 
+        if (this._auth.mode === 'oubli' || this._auth.mode === 'nouveau') return this._authMotDePasse(email, password, password2);
         if (!email || !password) { this._setAuthError('Veuillez remplir tous les champs.'); return; }
 
         btn.disabled = true;
@@ -128,6 +174,8 @@ const app = {
                 await this._signUp(email, password);
             } else {
                 await this._signIn(email, password);
+                /* Reconnexion après une session expirée : repartir d'une page propre */
+                if (this._aRecharger) { location.reload(); return; }
                 this._hideAuthScreen();
                 this._updateUserBadge();
                 this._showLoader();
@@ -154,7 +202,7 @@ const app = {
         this._auth.user = data.user;
         this._auth.token = data.access_token;
         this._auth.refreshToken = data.refresh_token;
-        localStorage.setItem('sb_session', JSON.stringify({ access_token: data.access_token, refresh_token: data.refresh_token }));
+        this._ecrireSession();
     },
 
     async _signUp(email, password) {
@@ -171,7 +219,7 @@ const app = {
             this._auth.user = data.user;
             this._auth.token = data.access_token;
             this._auth.refreshToken = data.refresh_token;
-            localStorage.setItem('sb_session', JSON.stringify({ access_token: data.access_token, refresh_token: data.refresh_token }));
+            this._ecrireSession();
             this._hideAuthScreen();
             this._updateUserBadge();
             this._showLoader();
@@ -186,44 +234,209 @@ const app = {
     },
 
     async _checkAuth() {
-        const stored = localStorage.getItem('sb_session');
-        if (!stored) return false;
+        const session = this._lireSession();
+        if (!session) return false;
+        this._auth.token = session.access_token;
+        this._auth.refreshToken = session.refresh_token;
         try {
-            const session = JSON.parse(stored);
             const { url, key } = this._sb;
-
             const r = await fetch(`${url}/auth/v1/user`, {
-                headers: { 'apikey': key, 'Authorization': `Bearer ${session.access_token}` }
+                headers: { 'apikey': key, 'Authorization': `Bearer ${session.access_token}` },
+                signal: AbortSignal.timeout(8000)
             });
             if (r.ok) {
-                const user = await r.json();
-                this._auth.user = user;
-                this._auth.token = session.access_token;
-                this._auth.refreshToken = session.refresh_token;
+                this._auth.user = await r.json();
+                this._ecrireSession();
                 return true;
             }
-
-            if (session.refresh_token) {
-                const rr = await fetch(`${url}/auth/v1/token?grant_type=refresh_token`, {
-                    method: 'POST',
-                    headers: { 'apikey': key, 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ refresh_token: session.refresh_token })
-                });
-                if (rr.ok) {
-                    const data = await rr.json();
-                    this._auth.user = data.user;
-                    this._auth.token = data.access_token;
-                    this._auth.refreshToken = data.refresh_token;
-                    localStorage.setItem('sb_session', JSON.stringify({ access_token: data.access_token, refresh_token: data.refresh_token }));
-                    return true;
-                }
+            if (r.status === 401 || r.status === 403) {
+                const etat = await this._renouvelerSession();
+                if (etat === 'ok') return true;
+                if (etat === 'refusee') { localStorage.removeItem('sb_session'); return false; }
             }
         } catch(e) { console.warn('Auth check failed:', e); }
+        /* Pas de réseau (ou Supabase en panne) : on garde la session et on travaille en local */
+        this._auth.user = session.user || this._utilisateurDuJeton(session.access_token);
+        return !!this._auth.user;
+    },
+
+    /* ── Mot de passe oublié ── */
+    async _demanderLien(email) {
+        const { url, key } = this._sb;
+        const retour = location.origin + location.pathname;
+        const r = await fetch(`${url}/auth/v1/recover?redirect_to=${encodeURIComponent(retour)}`, {
+            method: 'POST',
+            headers: { 'apikey': key, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email })
+        });
+        if (r.status === 429) throw new Error('Trop de demandes : réessaie dans quelques minutes.');
+        if (!r.ok) throw new Error("Impossible d'envoyer l'e-mail pour le moment.");
+    },
+
+    async _enregistrerNouveauMotDePasse(password) {
+        const { url, key } = this._sb;
+        const r = await fetch(`${url}/auth/v1/user`, {
+            method: 'PUT',
+            headers: { 'apikey': key, 'Authorization': `Bearer ${this._recup.access_token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password })
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(r.status === 422
+            ? "Choisis un mot de passe différent de l'ancien."
+            : 'Ce lien a expiré : redemande-en un.');
+        this._auth.user = data;
+        this._auth.token = this._recup.access_token;
+        this._auth.refreshToken = this._recup.refresh_token;
+        this._ecrireSession();
+        location.reload();
+    },
+
+    /* ── Suppression du compte ── */
+    ouvrirSuppressionCompte() {
+        if (document.getElementById('settings')?.classList.contains('open')) this.toggleSettings();
+        let modal = document.getElementById('suppressionCompteModal');
+        if (!modal) {
+            modal = document.createElement('div');
+            modal.id = 'suppressionCompteModal';
+            modal.className = 'modal';
+            document.body.appendChild(modal);
+        }
+        modal.innerHTML = `
+            <div class="modal-header"><h2 class="modal-title">⚠️ Supprimer mon compte</h2></div>
+            <div class="modal-body">
+                <p style="font-size:.84rem;line-height:1.6;margin:0 0 .75rem">Ton compte <b>${this._esc(this._auth.user?.email || '')}</b>, toutes tes données et leur historique seront effacés <b>définitivement</b>. Personne ne pourra les récupérer.</p>
+                <button type="button" class="bl-link" style="padding:0 0 .75rem" onclick="app.backupData()">⬇ Exporter mes données d'abord (Excel)</button>
+                <div class="form-group" style="margin:0"><label class="form-label">Ton mot de passe, pour confirmer</label>
+                    <input type="password" class="form-input" id="suppr-mdp" autocomplete="current-password"></div>
+                <div id="suppr-erreur" style="display:none;color:var(--danger);font-size:.78rem;margin-top:.5rem"></div>
+            </div>
+            <div class="modal-footer">
+                <button class="vp-btn-cancel" onclick="app._fermerSuppressionCompte()">Annuler</button>
+                <button class="vp-btn-save vp-btn-danger" id="suppr-ok" onclick="app.supprimerMonCompte()">Supprimer définitivement</button>
+            </div>`;
+        modal.classList.add('active');
+        document.getElementById('overlay').classList.add('active');
+    },
+
+    _fermerSuppressionCompte() {
+        document.getElementById('suppressionCompteModal')?.classList.remove('active');
+        document.getElementById('overlay')?.classList.remove('active');
+    },
+
+    async supprimerMonCompte() {
+        const mdp = document.getElementById('suppr-mdp').value;
+        const erreur = document.getElementById('suppr-erreur');
+        const btn = document.getElementById('suppr-ok');
+        const echec = m => { erreur.textContent = m; erreur.style.display = 'block'; btn.disabled = false; };
+        erreur.style.display = 'none';
+        if (!mdp) return echec('Saisis ton mot de passe.');
+        btn.disabled = true;
+        const uid = this._auth.user.id;
+        try {
+            await this._syncPromise;
+            try { await this._signIn(this._auth.user.email, mdp); }
+            catch(e) { return echec('Mot de passe incorrect.'); }
+            const r = await this._fetchConnecte(`${this._sb.url}/rest/v1/rpc/supprimer_mon_compte`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+            });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+        } catch(e) {
+            return echec("La suppression a échoué, rien n'a été effacé (" + e.message + ').');
+        }
+        this._auth.user = null;          // plus aucun envoi vers le cloud
+        this._lastSyncOk = true;
+        ['sb_session', 'suiviFinancier', 'suiviFinancierTime', 'suiviFinancierDirty', 'suiviFinancierSync',
+         'suiviFinancierBackup', 'vaultEnAttente_' + uid, 'vaultSnapDay_' + uid].forEach(k => localStorage.removeItem(k));
+        location.reload();
+    },
+
+    _lireSession() {
+        try { return JSON.parse(localStorage.getItem('sb_session')); } catch(e) { return null; }
+    },
+
+    _ecrireSession() {
+        const u = this._auth.user;
+        localStorage.setItem('sb_session', JSON.stringify({
+            access_token: this._auth.token,
+            refresh_token: this._auth.refreshToken,
+            user: u ? { id: u.id, email: u.email } : null
+        }));
+    },
+
+    _contenuJeton(jeton) {
+        try { return JSON.parse(atob(jeton.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))); } catch(e) { return null; }
+    },
+
+    _utilisateurDuJeton(jeton) {
+        const c = this._contenuJeton(jeton);
+        return c?.sub ? { id: c.sub, email: c.email || '' } : null;
+    },
+
+    /* 'ok' : nouveau jeton · 'refusee' : il faut se reconnecter · 'indisponible' : pas de réseau */
+    _renouvelerSession() {
+        if (this._renouvellement) return this._renouvellement;
+        this._renouvellement = (async () => {
+            /* Un autre onglet a peut-être déjà renouvelé la session */
+            const s = this._lireSession();
+            if (s && s.access_token !== this._auth.token && (this._contenuJeton(s.access_token)?.exp || 0) * 1000 > Date.now() + 60000) {
+                this._auth.token = s.access_token;
+                this._auth.refreshToken = s.refresh_token;
+                this._auth.user = this._auth.user || s.user;
+                return 'ok';
+            }
+            const refresh = s?.refresh_token || this._auth.refreshToken;
+            if (!refresh) return 'refusee';
+            try {
+                const { url, key } = this._sb;
+                const r = await fetch(`${url}/auth/v1/token?grant_type=refresh_token`, {
+                    method: 'POST',
+                    headers: { 'apikey': key, 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ refresh_token: refresh }),
+                    signal: AbortSignal.timeout(8000)
+                });
+                if (r.status === 400 || r.status === 401 || r.status === 403) return 'refusee';
+                if (!r.ok) return 'indisponible';
+                const data = await r.json();
+                this._auth.user = data.user;
+                this._auth.token = data.access_token;
+                this._auth.refreshToken = data.refresh_token;
+                this._ecrireSession();
+                return 'ok';
+            } catch(e) { return 'indisponible'; }
+        })().finally(() => { this._renouvellement = null; });
+        return this._renouvellement;
+    },
+
+    /* Appel Supabase au nom de l'utilisateur : renouvelle le jeton s'il a expiré */
+    async _fetchConnecte(adresse, options = {}) {
+        const envoyer = () => fetch(adresse, {
+            ...options,
+            headers: { ...options.headers, 'apikey': this._sb.key, 'Authorization': `Bearer ${this._auth.token || this._sb.key}` },
+            signal: AbortSignal.timeout(20000)
+        });
+        const exp = this._contenuJeton(this._auth.token || '')?.exp;
+        if (exp && exp * 1000 < Date.now() + 30000) await this._renouvelerSession();
+        let r = await envoyer();
+        if (r.status === 401) {
+            const etat = await this._renouvelerSession();
+            if (etat === 'ok') r = await envoyer();
+            else if (etat === 'refusee') this._sessionExpiree();
+        }
+        return r;
+    },
+
+    /* Les données restent sur l'appareil : elles seront envoyées après reconnexion */
+    _sessionExpiree() {
         localStorage.removeItem('sb_session');
-        return false;
+        this._showAuthScreen();
+        this.showLogin();
+        this._setAuthError('Ta session a expiré : reconnecte-toi. Tes modifications sont gardées sur cet appareil.');
+        this._aRecharger = true;
     },
 
     async signOut() {
+        if (localStorage.getItem('suiviFinancierDirty') === '1' && !await this._syncToSupabase()
+            && !confirm("Certaines modifications ne sont pas encore enregistrées dans le cloud. Elles seront perdues si tu te déconnectes. Continuer ?")) return;
         try {
             const { url, key } = this._sb;
             await fetch(`${url}/auth/v1/logout`, {
@@ -237,6 +450,8 @@ const app = {
         localStorage.removeItem('suiviFinancierTime');
         localStorage.removeItem('suiviFinancierDirty');
         localStorage.removeItem('suiviFinancierBackup');
+        localStorage.removeItem('suiviFinancierSync');
+        this._lastSyncOk = true;
         location.reload();
     },
 
@@ -252,6 +467,9 @@ const app = {
     },
 
     _initApp() {
+        /* Revenir sur Vault (autre appli, autre onglet, réveil du téléphone) : se mettre à jour */
+        document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') this._rafraichirDepuisCloud(); });
+        window.addEventListener('focus', () => this._rafraichirDepuisCloud());
 
         const wrapper = document.getElementById('zoom-wrapper');
         if (wrapper) wrapper.style.display = '';
@@ -820,108 +1038,152 @@ const app = {
 
     _auth: { user: null, token: null, refreshToken: null, mode: 'login' },
 
-    async _sbFetch(method, body) {
-        const { url, key, table } = this._sb;
-        const token = this._auth.token || key;
-        const userId = this._auth.user?.id;
-        const isUpsert = method === 'UPSERT';
-
-        let endpoint;
-        if (isUpsert) {
-            endpoint = `${url}/rest/v1/${table}?on_conflict=user_id`;
-        } else {
-            endpoint = userId
-                ? `${url}/rest/v1/${table}?user_id=eq.${userId}`
-                : `${url}/rest/v1/${table}?user_id=eq.null`;
-        }
-
-        const headers = {
-            'apikey': key,
-            'Authorization': `Bearer ${token}`,
-            'Content-Type': 'application/json',
-        };
-        if (isUpsert)        headers['Prefer'] = 'resolution=merge-duplicates,return=minimal';
-        if (method === 'GET') headers['Prefer'] = 'return=representation';
-
-        const r = await fetch(endpoint, {
-            method: isUpsert ? 'POST' : method,
-            headers,
+    async _sbFetch(method, { query = '', body, prefer } = {}) {
+        const { url, table } = this._sb;
+        return this._fetchConnecte(`${url}/rest/v1/${table}?${query}`, {
+            method,
+            headers: { 'Content-Type': 'application/json', ...(prefer ? { 'Prefer': prefer } : {}) },
             body: body ? JSON.stringify(body) : undefined
         });
+    },
 
-        if (!r.ok) {
-            const errText = await r.text();
-            throw new Error(`Supabase ${method} ${r.status}: ${errText}`);
+    async _ligneCloud(champs = 'data,updated_at') {
+        const r = await this._sbFetch('GET', { query: `user_id=eq.${this._auth.user.id}&select=${champs}` });
+        if (!r.ok) throw new Error(`Supabase ${r.status}: ${await r.text()}`);
+        return (await r.json())?.[0] || null;
+    },
+
+    /* ── Fusion à trois : dernière version commune (base), cet appareil, cloud ──
+       Ce qu'un seul côté a changé est gardé, une suppression reste une suppression,
+       et si les deux ont modifié le même élément, cet appareil l'emporte. */
+    _canon(v) {
+        if (Array.isArray(v)) return '[' + v.map(x => this._canon(x)).join(',') + ']';
+        if (v && typeof v === 'object') return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + this._canon(v[k])).join(',') + '}';
+        return JSON.stringify(v) ?? 'null';
+    },
+
+    _fusionner(base, local, distant) {
+        const egal = (a, b) => this._canon(a) === this._canon(b);
+        if (egal(local, distant) || egal(distant, base)) return local;
+        if (egal(local, base)) return distant;
+        if (Array.isArray(local) && Array.isArray(distant))
+            return this._fusionnerListes(Array.isArray(base) ? base : [], local, distant);
+        const objet = v => !!v && typeof v === 'object' && !Array.isArray(v);
+        if (!objet(local) || !objet(distant)) return local;
+        const b = objet(base) ? base : {};
+        const out = {};
+        new Set([...Object.keys(distant), ...Object.keys(local)]).forEach(k => {
+            if (k in local && k in distant) { out[k] = this._fusionner(b[k], local[k], distant[k]); return; }
+            const v = k in local ? local[k] : distant[k];
+            // Absent d'un côté : supprimé là-bas, sauf si l'autre côté l'a ajouté ou modifié entre-temps
+            if (!(k in b) || !egal(v, b[k])) out[k] = v;
+        });
+        return out;
+    },
+
+    _fusionnerListes(base, local, distant) {
+        const indexer = liste => {
+            const m = new Map(), vus = {};
+            liste.forEach(x => {
+                const k = x && typeof x === 'object' && x.id != null ? 'id:' + x.id : 'v:' + this._canon(x);
+                vus[k] = (vus[k] || 0) + 1;
+                m.set(k + '#' + vus[k], x);
+            });
+            return m;
+        };
+        const b = indexer(base), l = indexer(local), d = indexer(distant);
+        const out = [];
+        new Set([...d.keys(), ...l.keys()]).forEach(k => {
+            if (l.has(k) && d.has(k)) { out.push(this._fusionner(b.get(k), l.get(k), d.get(k))); return; }
+            const v = l.has(k) ? l.get(k) : d.get(k);
+            if (!b.has(k) || this._canon(v) !== this._canon(b.get(k))) out.push(v);
+        });
+        return out;
+    },
+
+    /* ── Copie locale : données + dernière version commune avec le cloud ── */
+    _ecrireLocal(dirty) {
+        try {
+            localStorage.setItem('suiviFinancier', JSON.stringify(this.data));
+            localStorage.setItem('suiviFinancierDirty', dirty ? '1' : '0');
+            localStorage.setItem('suiviFinancierSync', JSON.stringify({ owner: this._auth.user?.id, stamp: this._stamp, base: this._base }));
+        } catch(e) { console.error('localStorage save error:', e); }
+    },
+
+    _lireLocal() {
+        const uid = this._auth.user?.id;
+        const lire = k => { try { return JSON.parse(localStorage.getItem(k)); } catch(e) { return null; } };
+        let data = lire('suiviFinancier');
+        let sync = lire('suiviFinancierSync') || {};
+        let dirty = localStorage.getItem('suiviFinancierDirty');
+        let time = parseInt(localStorage.getItem('suiviFinancierTime') || '0');
+        /* Données d'un autre compte sur cet appareil : on ne les mélange jamais.
+           Ses modifications jamais envoyées sont mises de côté pour lui. */
+        if (sync.owner && uid && sync.owner !== uid) {
+            if (data && dirty === '1') {
+                try { localStorage.setItem('vaultEnAttente_' + sync.owner, JSON.stringify({ data, sync, time })); } catch(e) {}
+            }
+            ['suiviFinancier', 'suiviFinancierTime', 'suiviFinancierDirty', 'suiviFinancierSync', 'suiviFinancierBackup']
+                .forEach(k => localStorage.removeItem(k));
+            data = null; sync = {}; dirty = null; time = 0;
         }
-        return method === 'GET' ? r.json() : null;
+        const attente = uid && lire('vaultEnAttente_' + uid);
+        if (attente) {
+            ({ data, sync, time } = attente);
+            dirty = '1';
+            localStorage.removeItem('vaultEnAttente_' + uid);
+        }
+        return { data, sync, dirty, time };
     },
 
     async load() {
-        let cloudData = null;
-        let cloudTime = 0;
+        let ligne = null;
         let cloudOk = false;
         try {
-            const rows = await this._sbFetch('GET');
-            cloudData = rows?.[0]?.data || null;
-            cloudTime = rows?.[0]?.updated_at ? new Date(rows[0].updated_at).getTime() : 0;
+            ligne = await this._ligneCloud();
             cloudOk = true;
         } catch(e) {
             console.warn('Supabase indisponible, fallback localStorage:', e.message);
         }
 
-        let localData = null;
-        let localTime = 0;
-        let localDirty = false;
-        try {
-            const raw = localStorage.getItem('suiviFinancier');
-            if (raw) localData = JSON.parse(raw);
-            localTime = parseInt(localStorage.getItem('suiviFinancierTime') || '0');
-            const dirtyFlag = localStorage.getItem('suiviFinancierDirty');
-            /* Flag absent (ancienne version) → on se fie uniquement aux dates */
-            localDirty = dirtyFlag === null ? localTime > cloudTime : dirtyFlag === '1';
-        } catch(e) {}
+        const local = this._lireLocal();
+        this._base = local.sync.base || null;
+        this._stamp = local.sync.stamp || null;
 
-        /* Règle : la version la plus récente gagne.
-           Le local ne l'emporte que s'il contient des modifications jamais
-           envoyées au cloud (sync échouée / hors ligne) ET plus récentes que le cloud.
-           Compter les éléments ne marche pas : une suppression ferait « perdre »
-           la version à jour face à une copie périmée. */
-        let best = null;
-        let pushLocal = false;
-        if (!cloudOk) {
-            best = localData;                       // hors ligne : on travaille en local
-        } else if (!cloudData) {
-            best = localData;                       // rien dans le cloud : on remonte le local
-            pushLocal = !!localData;
-        } else if (localData && localDirty && localTime > cloudTime) {
-            best = localData;                       // modifs locales non synchronisées
-            pushLocal = true;
+        if (!cloudOk) {                                   // hors ligne : on travaille en local
+            if (local.data) { this._applyLoaded(local.data); this._ecrireLocal(local.dirty === '1'); }
+            return;
+        }
+
+        const cloud = ligne?.data || null;
+        /* La colonne n'a pas de fuseau : l'heure enregistrée est en UTC */
+        const heure = ligne?.updated_at || '';
+        const cloudTime = heure ? Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(heure) ? heure : heure + 'Z') : 0;
+        const dirty = local.dirty === null ? local.time > cloudTime : local.dirty === '1';
+        const base = this._base ? JSON.parse(this._base) : null;
+        this._stamp = ligne?.updated_at || null;
+        this._base = cloud ? JSON.stringify(cloud) : null;
+
+        let aEnvoyer = false;
+        if (!cloud) {                                     // rien dans le cloud : on remonte le local
+            if (local.data) { this._applyLoaded(local.data); aEnvoyer = true; }
+        } else if (local.data && dirty && base) {         // modifs en attente : on les fusionne
+            this._applyLoaded(this._fusionner(base, local.data, cloud));
+            aEnvoyer = true;
+        } else if (local.data && dirty && local.time > cloudTime) {
+            this._applyLoaded(local.data);                // ancienne version de Vault, sans base
+            aEnvoyer = true;
         } else {
-            best = cloudData;
-            if (localData && localDirty) {
-                /* Modifs locales non synchronisées mais plus anciennes que le cloud :
-                   on les écrase, en gardant une copie de secours */
-                try {
-                    localStorage.setItem('suiviFinancierBackup', JSON.stringify({ time: localTime, data: localData }));
-                } catch(e) {}
-                console.warn('Modifications locales non synchronisées remplacées par une version cloud plus récente (copie dans suiviFinancierBackup)');
+            if (local.data && dirty) {
+                try { localStorage.setItem('suiviFinancierBackup', JSON.stringify({ time: local.time, data: local.data })); } catch(e) {}
             }
+            this._applyLoaded(cloud);
         }
 
-        if (best) {
-            this._applyLoaded(best);
-            if (best === cloudData) {
-                try {
-                    localStorage.setItem('suiviFinancier', JSON.stringify(best));
-                    localStorage.setItem('suiviFinancierTime', cloudTime.toString());
-                    localStorage.setItem('suiviFinancierDirty', '0');
-                } catch(e) {}
-            } else if (pushLocal) {
-                this._syncToSupabase();
-            }
-            /* Copie du jour (état à l'ouverture, avant toute modif) */
-            if (cloudOk) this._snapshotDuJour();
-        }
+        if (cloud || local.data) this._ecrireLocal(aEnvoyer);
+        if (aEnvoyer) await this._syncToSupabase();
+        /* Copie du jour (état à l'ouverture, avant toute modif) */
+        if (cloud || local.data) this._snapshotDuJour();
     },
 
     /* ── Historique : une copie complète par jour, 30 jours glissants ── */
@@ -933,17 +1195,11 @@ const app = {
     },
 
     async _historyFetch(method, query, body, prefer) {
-        const { url, key } = this._sb;
-        const headers = {
-            'apikey': key,
-            'Authorization': `Bearer ${this._auth.token || key}`,
-            'Content-Type': 'application/json',
-        };
-        if (prefer) headers['Prefer'] = prefer;
-        const r = await fetch(`${url}/rest/v1/${this._historyTable}?${query}`, {
-            method, headers, body: body ? JSON.stringify(body) : undefined
+        return this._fetchConnecte(`${this._sb.url}/rest/v1/${this._historyTable}?${query}`, {
+            method,
+            headers: { 'Content-Type': 'application/json', ...(prefer ? { 'Prefer': prefer } : {}) },
+            body: body ? JSON.stringify(body) : undefined
         });
-        return r;
     },
 
     async _snapshotDuJour(kind = 'auto') {
@@ -1017,11 +1273,15 @@ const app = {
                     if (!snap) throw new Error('copie introuvable');
                     const ok = await this._snapshotDuJour('avant-restauration');
                     if (!ok) throw new Error('impossible de sauvegarder l\'état actuel, restauration annulée');
+                    /* Repartir de la version actuelle du cloud : la copie la remplace entièrement */
+                    await this._syncPromise;
+                    const ligne = await this._ligneCloud();
+                    this._base = ligne ? JSON.stringify(ligne.data) : null;
+                    this._stamp = ligne?.updated_at || null;
                     this._applyLoaded(snap);
-                    localStorage.setItem('suiviFinancier', JSON.stringify(this.data));
                     localStorage.setItem('suiviFinancierTime', Date.now().toString());
-                    localStorage.setItem('suiviFinancierDirty', '1');
-                    await this._syncToSupabase();
+                    this._ecrireLocal(true);
+                    if (!await this._syncToSupabase()) throw new Error('envoi impossible');
                     this.notify('✅ Copie restaurée', 'success');
                     setTimeout(() => location.reload(), 600);
                 } catch(e) {
@@ -1071,59 +1331,112 @@ const app = {
     },
 
     save() {
-        try {
-            const now = Date.now();
-            localStorage.setItem('suiviFinancier', JSON.stringify(this.data));
-            localStorage.setItem('suiviFinancierTime', now.toString());
-            localStorage.setItem('suiviFinancierDirty', '1');
-            this._lastChange = now;
-            this._lastSyncOk = false;
-        } catch(e) { console.error('localStorage save error:', e); }
-
+        const now = Date.now();
+        try { localStorage.setItem('suiviFinancierTime', now.toString()); } catch(e) {}
+        this._lastChange = now;
+        this._lastSyncOk = false;
+        this._ecrireLocal(true);
         this._syncToSupabase();
     },
 
-    async _syncToSupabase() {
-        if (!this._auth.user?.id) return;
-        /* Un seul envoi à la fois : sinon une requête plus ancienne peut
-           arriver après une plus récente et écraser le cloud */
-        if (this._syncInFlight) { this._syncPending = true; return; }
-        this._syncInFlight = true;
-        this._syncPending = false;
+    /* Un seul envoi à la fois ; les demandes arrivées entre-temps sont rejouées ensuite */
+    _syncToSupabase() {
+        if (!this._auth.user?.id) return Promise.resolve(false);
+        if (this._syncPromise) { this._syncPending = true; return this._syncPromise; }
+        this._syncPromise = (async () => {
+            let ok = false;
+            do {
+                this._syncPending = false;
+                ok = await this._envoyer();
+            } while (ok && this._syncPending);
+            return ok;
+        })().finally(() => { this._syncPromise = null; });
+        return this._syncPromise;
+    },
+
+    /* N'écrit que si le cloud n'a pas bougé depuis notre dernière version ;
+       sinon fusionne avec ce qu'un autre appareil a envoyé, puis réessaie. */
+    async _envoyer() {
         const dot   = document.getElementById('sync-dot');
         const label = document.getElementById('sync-label');
         if (dot)   dot.style.background = 'var(--warning)';
         if (label) label.textContent    = 'sync…';
-        const savedTime = localStorage.getItem('suiviFinancierTime');
+        const uid = this._auth.user.id;
+        let fusion = false;
         try {
-            await this._sbFetch('UPSERT', {
-                user_id: this._auth.user.id,
-                data: this.data,
-                updated_at: new Date().toISOString()
-            });
-            if (dot)   dot.style.background = 'var(--success)';
-            if (label) label.textContent    = 'sauvé ✓';
-            this._lastSyncOk = !this._syncPending;
-            /* Ne marquer « propre » que si rien n'a été modifié pendant l'envoi */
-            try {
-                if (localStorage.getItem('suiviFinancierTime') === savedTime)
-                    localStorage.setItem('suiviFinancierDirty', '0');
-            } catch(e) {}
-            setTimeout(() => {
-                if (dot)   dot.style.background = 'var(--text-tertiary)';
-                if (label) label.textContent    = 'cloud';
-            }, 2500);
+            for (let essai = 0; essai < 5; essai++) {
+                const envoi = JSON.stringify(this.data);
+                const body = { user_id: uid, data: JSON.parse(envoi), updated_at: new Date().toISOString() };
+                const r = await this._sbFetch(this._stamp ? 'PATCH' : 'POST', {
+                    query: (this._stamp ? `user_id=eq.${uid}&updated_at=eq.${encodeURIComponent(this._stamp)}&` : '') + 'select=updated_at',
+                    body,
+                    prefer: 'return=representation'
+                });
+                if (!r.ok && r.status !== 409) throw new Error(`Supabase ${r.status}: ${await r.text()}`);
+                const lignes = r.ok ? await r.json() : [];
+                if (lignes.length) {
+                    this._base = envoi;
+                    this._stamp = lignes[0].updated_at;
+                    const propre = JSON.stringify(this.data) === envoi;
+                    this._ecrireLocal(!propre);
+                    this._lastSyncOk = propre;
+                    if (dot)   dot.style.background = 'var(--success)';
+                    if (label) label.textContent    = 'sauvé ✓';
+                    setTimeout(() => {
+                        if (dot)   dot.style.background = 'var(--text-tertiary)';
+                        if (label) label.textContent    = 'cloud';
+                    }, 2500);
+                    if (fusion) this._rafraichirInterface();
+                    return true;
+                }
+                /* Un autre appareil a écrit entre-temps */
+                const ligne = await this._ligneCloud();
+                if (!ligne) { this._stamp = null; continue; }
+                const base = this._base ? JSON.parse(this._base) : null;
+                this._applyLoaded(this._fusionner(base, JSON.parse(JSON.stringify(this.data)), ligne.data || {}));
+                this._base = JSON.stringify(ligne.data || {});
+                this._stamp = ligne.updated_at;
+                this._ecrireLocal(true);
+                fusion = true;
+            }
+            throw new Error('le cloud change trop vite, réessaie dans un instant');
         } catch(e) {
             if (dot)   dot.style.background = 'var(--danger)';
             if (label) label.textContent    = 'erreur';
             this._lastSyncOk = false;
             console.error('Supabase sync error:', e.message);
-
-            this.notify(`☁️ Sync échouée : ${e.message}`, 'error');
-        } finally {
-            this._syncInFlight = false;
-            if (this._syncPending) this._syncToSupabase();
+            this.notify(navigator.onLine ? `☁️ Sync échouée : ${e.message}` : '☁️ Hors ligne : tes modifications sont gardées sur cet appareil', 'error');
+            return false;
         }
+    },
+
+    /* Au retour sur Vault : envoyer ce qui attend, sinon récupérer les nouveautés du cloud */
+    async _rafraichirDepuisCloud() {
+        if (!this._auth.user?.id || this._syncPromise) return;
+        if (Date.now() - (this._dernierRafraichi || 0) < 2000) return;
+        this._dernierRafraichi = Date.now();
+        try {
+            if (localStorage.getItem('suiviFinancierDirty') === '1') { await this._syncToSupabase(); return; }
+            const avant = this._stamp;
+            const vu = await this._ligneCloud('updated_at');
+            if (!vu || vu.updated_at === avant) return;
+            const ligne = await this._ligneCloud();
+            /* Un envoi est passé pendant le téléchargement : notre version est plus à jour */
+            if (this._syncPromise || this._stamp !== avant) return;
+            /* Une saisie a eu lieu pendant le téléchargement : la fusion s'en charge */
+            if (localStorage.getItem('suiviFinancierDirty') === '1') { await this._syncToSupabase(); return; }
+            if (!ligne?.data) return;
+            this._applyLoaded(ligne.data);
+            this._base = JSON.stringify(ligne.data);
+            this._stamp = ligne.updated_at;
+            this._ecrireLocal(false);
+            this._rafraichirInterface();
+        } catch(e) { console.warn('Actualisation impossible :', e.message); }
+    },
+
+    _rafraichirInterface() {
+        ['_rafraichirApresTransaction', 'updateComptesUI', 'updateCategoriesSelects', 'refreshObjectifs', 'refreshNotes', 'applyAllLayouts']
+            .forEach(f => { try { this[f](); } catch(e) { console.warn(f, e); } });
     },
 
     checkBackupReminder() {
@@ -10181,9 +10494,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Retour du réseau → renvoyer les modifications restées en local
     window.addEventListener('online', () => {
-        try {
-            if (localStorage.getItem('suiviFinancierDirty') === '1') app._syncToSupabase();
-        } catch(e) {}
+        try { app._dernierRafraichi = 0; app._rafraichirDepuisCloud(); } catch(e) {}
     });
 
     // Alerte si hors ligne avec modifications non syncées, OU si le dernier sync a échoué
